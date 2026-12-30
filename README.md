@@ -1,6 +1,6 @@
 # arcgis-portal-mcp
 
-**v1.15.0.** 81 tools for ArcGIS Enterprise Portal and ArcGIS Online.
+**v1.15.1.** 81 tools for ArcGIS Enterprise Portal and ArcGIS Online.
 
 A Model Context Protocol (MCP) server that gives AI assistants direct access to your ArcGIS content. Search, inspect, edit, publish, and admin through natural language.
 
@@ -8,7 +8,15 @@ Works with Claude Desktop, Cursor, VS Code Copilot, and any MCP-compatible clien
 
 > **Disclaimer:** This is an independent open-source project. Not affiliated with, endorsed by, or sponsored by Esri. "ArcGIS" is a registered trademark of Esri.
 
-## What's new in v1.14.0
+## What's new in v1.15.1
+
+- **Security hardening**: outbound Portal, service, geoprocessing, and federated Server Admin requests are restricted to validated trusted destinations. Credentials stay bound to their configured Portal, caller-supplied tokens are not forwarded, redirects are rejected, and URL allowlists use exact normalized matching.
+- **Sensitive-file upload block**: `upload_item` refuses `.env`, private key, and credential-store files from any allowed upload location, so working-directory credentials cannot be published as portal items.
+- **Regional ArcGIS Online support**: hosted-service URLs on the regional clusters `services-eu1.arcgis.com` and `services-ap1.arcgis.com` are now trusted for the connected organization (EU/AP region orgs).
+- **Token expiry fix**: ArcGIS `generateToken` expiry timestamps are now correctly normalized from milliseconds, so connection status reports a realistic remaining lifetime.
+- **Federated Server Admin fix**: when discovery returns only a Server base URL, the Admin root is narrowed correctly without blocking trusted service requests.
+
+### What's new in v1.14.0
 
 - **Publishing fixed for ArcGIS Enterprise 12.x**: `upload_item` now uses the correct `/addItem` endpoint, and `publish_from_item` sends the exact wire format ArcGIS expects (`fileType`, lowercase `itemid`, user GUID in the publish URL). On Enterprise 12.x the old code returned "success" but the hosted service was never created on ArcGIS Server.
 - **CSV publish just works**: publish a CSV without a `layerInfo` and the field schema is auto-generated from your headers and first data row, including lat/lon coordinate detection. ArcGIS silently fails CSV publish without it.
@@ -551,8 +559,8 @@ MCP_ALLOWED_OWNERS=jsmith,mgarcia,admin
 # Only share with these group IDs
 MCP_ALLOWED_GROUPS=abc123,def456
 
-# Only operate on services at these URL prefixes
-MCP_ALLOWED_SERVICE_URLS=https://gis.example.com/portal/sharing/rest/services
+# Further restrict service access to these trusted federated service roots
+MCP_ALLOWED_SERVICE_URLS=https://gis.example.com/arcgis/rest/services
 ```
 
 Operations targeting resources outside the allowlist are rejected with a clear error message. For batch operations, items outside the owner allowlist are skipped with per-item reporting.
@@ -631,6 +639,8 @@ pytest
 # Run linting
 ruff check arcgis_portal_mcp/
 ```
+
+For authentication, network, URL, permissions, file-access, or admin changes, follow the [Security Review Checklist](docs/security-review-checklist.md) before merging or releasing.
 
 ## License
 

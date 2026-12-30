@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.15.1 (2026-12-29)
+
+### Security
+- Hardened outbound requests by validating Portal, service, geoprocessing, and federated Server Admin destinations against trusted roots; rejected redirects and removed caller-supplied tokens before attaching the connected Portal token.
+- Bound credentials loaded from configuration to their configured Portal and replaced prefix-based allowlist checks with exact normalized URL matching.
+- Added regression coverage for untrusted destinations, token handling, redirects, URL boundaries, and read-only enforcement.
+- `upload_item` now refuses sensitive files (.env and other dotfiles, private keys, credential-store filenames) from any allowed upload location; the working-directory default could otherwise publish the server's own `.env` credentials as a portal item (Dmitry Sergeev).
+- `get_item_thumbnail` accepts only 32-character hex item IDs, so a hostile item ID cannot escape the thumbnails folder via the local filename (Dmitry Sergeev).
+- Accepted regional ArcGIS Online hosted-service hosts (`services-eu1.arcgis.com`, `services-ap1.arcgis.com`, per Esri domain requirements v2.3) in the organization-scoped trust check.
+
+### Bug Fixes
+- Correctly normalized ArcGIS `generateToken` millisecond expiry timestamps to seconds, preventing misleading token-lifetime reporting.
+- Narrowed federated Server Admin roots when discovery returns only a Server base URL, keeping trusted service URLs usable without broadening Admin API access.
+- Selected the hosting Server for default admin operations from the Portal's federation metadata (`serverRole` "HOSTING_SERVER" or `isHosted` true) instead of the first discovered admin root; with several federated Servers and no hosting marker, no admin URL is auto-selected and callers must pass an explicit URL.
+
+### Verification
+- Local verification for this revision: 285 tests passed, targeted Ruff, `compileall`, and `git diff --check` passed. DC staging has not been revalidated against this revised patch.
+
+### Security Report Credit
+- Dmitry Sergeev ([SergeevDmitry](https://github.com/SergeevDmitry)), using [mcp-scanner](https://github.com/devlab-group/mcp-scanner).
+
 ## v1.15.0 (2026-10-03)
 
 ### New Tools (8, total 81)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import urllib.parse
 import webbrowser
 from datetime import datetime
@@ -28,6 +29,14 @@ import requests
 import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from .security import (
+    is_arcgis_online_service_for_org,
+    normalize_service_url,
+    url_is_within,
+    validate_portal_destination,
+    validate_service_destination,
+)
 
 # Conditionally suppress InsecureRequestWarning for self-signed certs.
 # Only suppressed when TLS verification is explicitly disabled (MCP_TLS_VERIFY=false).
@@ -55,6 +64,11 @@ class ArcGISClient:
         self._auth_method: str | None = None
         self._reconnect_params: dict[str, str] = {}  # stored for auto-refresh
         self._server_admin_url: str = ""  # cached hosting server admin base URL
+        self._service_roots: list[str] | None = None
+        self._server_admin_roots: list[str] = []
+        self._hosting_admin_roots: list[str] = []
+        self._portal_org_id: str | None = None
+        self._read_only = False
         self._session = requests.Session()
         # TLS verification: ON by default (MCP_TLS_VERIFY defaults to true).
         # Set MCP_TLS_VERIFY=false in .env for Enterprise portals with self-signed certs.
@@ -95,7 +109,9 @@ class ArcGISClient:
 
         Returns True if reconnection succeeded, False otherwise.
         """
-        if not self._reconnect_params:
+        if self._read_only or os.environ.get("MCP_READ_ONLY", "false").lower() in {"true", "1", "yes"}:
+            return False
+        if not self._reconnect_params or self._auth_method != "username_password":
             return False
         try:
             self.connect_username_password(**self._reconnect_params)
@@ -163,7 +179,7 @@ class ArcGISClient:
             "f": "json",
         }
 
-        resp = self._session.post(token_url, data=data, timeout=30)
+        resp = self._portal_request(token_url, "POST", data=data, timeout=30)
         result = resp.json()
 
         if "error" in result:
@@ -257,7 +273,7 @@ class ArcGISClient:
             "f": "json",
         }
 
-        resp = self._session.post(token_url, data=data, timeout=30)
+        resp = self._portal_request(token_url, "POST", data=data, timeout=30)
         result = resp.json()
 
         if "error" in result:
@@ -313,7 +329,7 @@ class ArcGISClient:
             "f": "json",
         }
 
-        resp = self._session.post(token_url, data=data, timeout=30)
+        resp = self._portal_request(token_url, "POST", data=data, timeout=30)
         result = resp.json()
 
         if "error" in result:
@@ -321,8 +337,11 @@ class ArcGISClient:
             raise ConnectionError(f"generateToken failed: {error_msg}")
 
         token = result["token"]
-        expires_in = result.get("expires", 7200)  # seconds
-        expires_at = datetime.now().timestamp() + expires_in
+        expires = result.get("expires", 7200)
+        # generateToken returns an absolute Unix timestamp in milliseconds.
+        # Keep supporting the seconds-duration fallback used when expires is absent.
+        expires_at = expires / 1000 if expires > 10_000_000_000 else datetime.now().timestamp() + expires
+        expires_in = max(0, round(expires_at - datetime.now().timestamp()))
 
         self._token = token
         self._token_expires = expires_at
@@ -407,14 +426,16 @@ class ArcGISClient:
         url = f"{self.portal_url.rstrip('/')}/portaladmin{endpoint}"
         params = dict(params or {})
         params["f"] = "json"
-        params["token"] = self._token  # type: ignore[arg-type]
 
         try:
             if method.upper() == "GET":
-                resp = self._session.get(url, params=params, timeout=30)
+                resp = self._portal_request(
+                    url, "GET", authenticated=True, params=params, timeout=30,
+                )
             else:
-                resp = self._session.post(url, data=params, timeout=30)
-
+                resp = self._portal_request(
+                    url, "POST", authenticated=True, data=params, timeout=30,
+                )
             resp.raise_for_status()
             data = resp.json()
 
@@ -446,35 +467,264 @@ class ArcGISClient:
             logger.error("Admin API returned non-JSON at %s", endpoint)
             return {"error": "Non-JSON response"}
 
-    def _get_server_admin_url(self) -> str | None:
-        """Derive the hosting server admin URL from the portal's helper services.
+    def _request(
+        self,
+        url: str,
+        method: str = "GET",
+        *,
+        destination: str,
+        authenticated: bool = False,
+        token: str | None = None,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Validate a destination, optionally attach the connected token, then request it.
 
-        ArcGIS Enterprise 12.x no longer exposes a servicesServer field in
-        /portals/self, so we derive the base from the geometry helper service
-        URL (e.g. https://host/arcgis/rest/services/Geometry/GeometryServer)
-        and cache the result.
+        All outbound HTTP requests from the client go through this method. The
+        destination kind is explicit so item/service metadata cannot widen trust.
+        """
+        if destination == "portal":
+            trusted = bool(self.portal_url and url_is_within(url, self.portal_url))
+        elif destination == "service":
+            roots = self._trusted_service_roots()
+            try:
+                validate_service_destination(
+                    url,
+                    roots,
+                    allowlist=os.environ.get("MCP_ALLOWED_SERVICE_URLS", ""),
+                )
+                trusted = True
+            except ValueError:
+                trusted = is_arcgis_online_service_for_org(
+                    url, self.portal_url, self._portal_org_id,
+                )
+                if trusted:
+                    configured_roots = os.environ.get("MCP_ALLOWED_SERVICE_URLS", "")
+                    if configured_roots:
+                        validate_service_destination(url, [url], allowlist=configured_roots)
+                    else:
+                        normalize_service_url(url)
+                else:
+                    raise
+        elif destination == "server_admin":
+            trusted = any(url_is_within(url, root) for root in self._server_admin_roots)
+        else:
+            raise ValueError("Unknown request destination type")
+
+        if not trusted:
+            raise ValueError(f"Request URL is outside the trusted {destination} destinations")
+
+        method = method.upper()
+        if method not in {"GET", "POST", "HEAD"}:
+            raise ValueError("Unsupported HTTP method")
+
+        params = dict(kwargs.pop("params", {}) or {})
+        data = kwargs.pop("data", None)
+        data = dict(data) if isinstance(data, dict) else data
+
+        # Remove token parameters embedded in URLs and supplied mappings. A
+        # trusted destination receives only the connected Portal token.
+        parts = urllib.parse.urlsplit(url)
+        query = [
+            (key, value)
+            for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            if key.lower() != "token"
+        ]
+        url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment))
+        params = {key: value for key, value in params.items() if str(key).lower() != "token"}
+        if isinstance(data, dict):
+            data = {key: value for key, value in data.items() if str(key).lower() != "token"}
+
+        # Explicit tokens are accepted only for calls to the already validated
+        # Portal (for example validating a supplied Portal token). For all
+        # other authenticated requests, use only this client's current token.
+        active_token = None
+        if destination == "portal" and token is not None:
+            active_token = token
+        elif authenticated:
+            active_token = self.token
+        if active_token:
+            target = params if method in {"GET", "HEAD"} else data if isinstance(data, dict) else None
+            if target is None:
+                raise ValueError("Authenticated POST requests require form data")
+            target["token"] = active_token
+
+        # Redirects could move credentials to an untrusted host. Do not let
+        # request callers override this safety property.
+        kwargs.pop("allow_redirects", None)
+        request_options = {
+            **kwargs,
+            "allow_redirects": False,
+            "timeout": kwargs.pop("timeout", 30),
+        }
+        try:
+            if method in {"GET", "HEAD"}:
+                sender = self._session.get if method == "GET" else self._session.head
+                response = sender(url, params=params or None, **request_options)
+            else:
+                response = self._session.post(
+                    url, params=params or None, data=data, **request_options,
+                )
+        except requests.exceptions.RequestException as exc:
+            # Adapter/network exceptions can include the full prepared URL, which
+            # may contain an auth token. Do not propagate the original exception:
+            # its request/response objects can expose the unsanitized URL too.
+            message = str(exc)
+            for secret in (active_token, token):
+                if secret:
+                    message = message.replace(secret, "[REDACTED]")
+            message = re.sub(
+                r"(?i)([?&](?:token|access_token|client_secret|password)=)[^&#\s]*",
+                r"\1[REDACTED]",
+                message,
+            )
+            try:
+                sanitized = type(exc)(message)
+            except TypeError:
+                sanitized = requests.exceptions.RequestException(message)
+            raise sanitized from None
+
+        # Requests includes response.url in HTTPError text. Strip query tokens
+        # before callers log or return that exception to an MCP client.
+        response_url = response.url if isinstance(response.url, str) else url
+        response_parts = urllib.parse.urlsplit(response_url)
+        safe_query = [
+            (key, value)
+            for key, value in urllib.parse.parse_qsl(response_parts.query, keep_blank_values=True)
+            if key.lower() != "token"
+        ]
+        if isinstance(response.url, str):
+            response.url = urllib.parse.urlunsplit((
+                response_parts.scheme, response_parts.netloc, response_parts.path,
+                urllib.parse.urlencode(safe_query), response_parts.fragment,
+            ))
+        if response.status_code in {301, 302, 303, 307, 308}:
+            raise requests.exceptions.HTTPError(
+                f"{destination.replace('_', ' ').title()} redirect refused",
+                response=response,
+            )
+        return response
+
+    def _portal_request(
+        self, url: str, method: str = "GET", *, authenticated: bool = False,
+        token: str | None = None, **kwargs: Any,
+    ) -> requests.Response:
+        """Send a request only to the connected Portal via the shared guard."""
+        return self._request(
+            url, method, destination="portal", authenticated=authenticated,
+            token=token, **kwargs,
+        )
+
+    def _trusted_service_roots(self) -> list[str]:
+        """Discover federated service roots from the connected Portal's Sharing API."""
+        if self._service_roots is not None:
+            return self._service_roots
+
+        roots: set[str] = set()
+
+        # The Sharing REST resource is available to ordinary authenticated
+        # members. Do not depend on /federation/servers, which is Portal Admin API.
+        servers = self._sharing_request("/portals/self/servers")
+        if isinstance(servers, dict):
+            for server in servers.get("servers", []):
+                if not isinstance(server, dict):
+                    continue
+                is_hosting = (
+                    server.get("serverRole") == "HOSTING_SERVER"
+                    or server.get("isHosted") is True
+                )
+                for key in ("url", "adminUrl"):
+                    candidate = server.get(key)
+                    if not isinstance(candidate, str) or not candidate:
+                        continue
+                    try:
+                        server_root = normalize_service_url(candidate)
+                    except ValueError:
+                        continue
+                    lower_path = server_root.lower()
+                    marker = "/rest/services"
+                    if marker in lower_path:
+                        index = lower_path.index(marker)
+                        roots.add(server_root[:index + len(marker)])
+                    if key == "adminUrl":
+                        # Some Enterprise portals return the federated Server
+                        # base here (for example, /arcgis), not the Admin API URL.
+                        # Keep only the narrower Admin API path trusted, so it
+                        # cannot shadow legitimate /rest/services requests.
+                        admin_root = (
+                            server_root
+                            if lower_path.endswith("/admin")
+                            else f"{server_root}/admin"
+                        )
+                        self._server_admin_roots.append(admin_root)
+                        if is_hosting:
+                            # Portal-authoritative hosting marker (Sharing API
+                            # documents serverRole/isHosted per federated site).
+                            self._hosting_admin_roots.append(admin_root)
+                    elif key == "url" and marker not in lower_path:
+                        roots.add(f"{server_root}/rest/services")
+
+        # AGOL hosted services live on services*.arcgis.com, not on the
+        # portal host. Trust is constrained by the organization ID returned
+        # by this authenticated Portal, then enforced on every request.
+        if self.portal_url:
+            portal_host = (urllib.parse.urlsplit(self.portal_url).hostname or "").lower()
+            if (portal_host in {"arcgis.com", "www.arcgis.com"}
+                    or portal_host.endswith(".maps.arcgis.com")):
+                portal_info = self.get_portal_info()
+                org_id = portal_info.get("id") if isinstance(portal_info, dict) else None
+                self._portal_org_id = org_id if isinstance(org_id, str) else None
+
+        if roots or (self._portal_org_id and self.portal_url):
+            self._service_roots = sorted(roots)
+        return sorted(roots)
+
+    def service_request(
+        self, url: str, method: str = "GET", *, authenticated: bool = True,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Request a service URL under a confirmed federated Server root."""
+        if any(url_is_within(url, root) for root in self._server_admin_roots):
+            raise ValueError("Service URL targets a Server Admin API root")
+        return self._request(
+            url, method, destination="service", authenticated=authenticated,
+            **kwargs,
+        )
+
+    def _get_server_admin_url(self) -> str | None:
+        """Select the hosting Server admin URL from federated Server metadata.
+
+        The Sharing API marks the hosting server with serverRole
+        "HOSTING_SERVER" (or isHosted true). Without a hosting marker and
+        with several federated Servers, no URL is returned: callers must
+        pass an explicit service URL rather than let the client pick an
+        arbitrary federated site for admin operations.
         """
         if self._server_admin_url:
             return self._server_admin_url
 
-        portal_info = self.get_portal_info()
-        if not portal_info or "error" in portal_info:
-            logger.error("Cannot derive server admin URL: portal info unavailable")
-            return None
-
-        helpers = portal_info.get("helperServices", {})
-        geometry = helpers.get("geometry", {})
-        geom_url = geometry.get("url", "") if isinstance(geometry, dict) else ""
-        if "/rest/services/" not in geom_url:
+        self._trusted_service_roots()
+        if self._hosting_admin_roots:
+            if len(self._hosting_admin_roots) > 1:
+                logger.warning(
+                    "Portal reports multiple hosting Servers; using %s",
+                    sorted(self._hosting_admin_roots)[0],
+                )
+            self._server_admin_url = sorted(self._hosting_admin_roots)[0]
+            return self._server_admin_url
+        if len(self._server_admin_roots) == 1:
+            # Older portals may omit serverRole/isHosted; a single federated
+            # Server is unambiguous.
+            self._server_admin_url = self._server_admin_roots[0]
+            return self._server_admin_url
+        if self._server_admin_roots:
             logger.error(
-                "Cannot derive server admin URL from helperServices.geometry.url: %s",
-                geom_url,
+                "Portal reports %d federated Servers without a hosting "
+                "marker; pass an explicit service URL to target one",
+                len(self._server_admin_roots),
             )
             return None
-
-        base = geom_url.split("/rest/services/")[0].rstrip("/")
-        self._server_admin_url = f"{base}/admin"
-        return self._server_admin_url
+        logger.error("No federated Server adminUrl is available from Portal metadata")
+        return None
 
     def _server_admin_request(
         self, url: str, params: dict[str, Any] | None = None,
@@ -501,16 +751,23 @@ class ArcGISClient:
             logger.error("Token expired, reconnect first")
             return None
 
+        if not any(url_is_within(url, root) for root in self._server_admin_roots):
+            return {"error": "Server Admin URL is not a trusted federated admin root"}
+
         params = dict(params or {})
         params["f"] = "json"
-        params["token"] = self._token  # type: ignore[arg-type]
 
         try:
             if method.upper() == "GET":
-                resp = self._session.get(url, params=params, timeout=30)
+                resp = self._request(
+                    url, "GET", destination="server_admin", authenticated=True,
+                    params=params, timeout=30,
+                )
             else:
-                resp = self._session.post(url, data=params, timeout=30)
-
+                resp = self._request(
+                    url, "POST", destination="server_admin", authenticated=True,
+                    data=params, timeout=30,
+                )
             resp.raise_for_status()
             data = resp.json()
 
@@ -742,7 +999,7 @@ class ArcGISClient:
         if t:
             data["token"] = t
         try:
-            resp = self._session.post(url, data=data, timeout=60)
+            resp = self.service_request(url, "POST", data=data, timeout=60)
             resp.raise_for_status()
             result = resp.json()
             if "error" in result:
@@ -776,7 +1033,7 @@ class ArcGISClient:
         if t:
             data["token"] = t
         try:
-            resp = self._session.post(url, data=data, timeout=60)
+            resp = self.service_request(url, "POST", data=data, timeout=60)
             resp.raise_for_status()
             result = resp.json()
             if "error" in result:
@@ -815,7 +1072,7 @@ class ArcGISClient:
         if t:
             data["token"] = t
         try:
-            resp = self._session.post(url, data=data, timeout=60)
+            resp = self.service_request(url, "POST", data=data, timeout=60)
             resp.raise_for_status()
             result = resp.json()
             if "error" in result:
@@ -1136,7 +1393,9 @@ class ArcGISClient:
         try:
             with open(p, "rb") as fh:
                 files = {"file": (p.name, fh)}
-                resp = self._session.post(url, data=params, files=files, timeout=120)
+                resp = self._portal_request(
+                    url, "POST", data=params, files=files, authenticated=True, timeout=120,
+                )
             resp.raise_for_status()
             data = resp.json()
             if "error" in data:
@@ -1154,7 +1413,7 @@ class ArcGISClient:
         params: dict[str, Any] = {"f": "json"}
         if self.token:
             params["token"] = self.token
-        resp = self._session.get(url, params=params, timeout=30)
+        resp = self._portal_request(url, "GET", params=params, timeout=30)
         return resp.text
 
     @staticmethod
@@ -1424,11 +1683,9 @@ class ArcGISClient:
             editing info, and supported operations.
         """
         url = service_url.rstrip("/") + f"/{layer_id}?f=json"
-        if self.token:
-            url += f"&token={self.token}"
 
         try:
-            resp = self._session.get(url, timeout=30)
+            resp = self.service_request(url, "GET", authenticated=True, timeout=30)
             resp.raise_for_status()
             data = resp.json()
             if "error" in data:
@@ -1578,7 +1835,7 @@ class ArcGISClient:
             url += f"&token={self.token}"
 
         try:
-            resp = self._session.get(url, timeout=30)
+            resp = self.service_request(url, "GET", timeout=30)
             resp.raise_for_status()
             data = resp.json()
             if "error" in data:
@@ -1666,7 +1923,7 @@ class ArcGISClient:
                 request_params[k] = v if isinstance(v, str) else json.dumps(v)
 
         try:
-            resp = self._session.post(url, data=request_params, timeout=300)
+            resp = self.service_request(url, "POST", data=request_params, timeout=300)
             resp.raise_for_status()
             data = resp.json()
             if "error" in data:
@@ -1705,7 +1962,7 @@ class ArcGISClient:
                 request_params[k] = v if isinstance(v, str) else json.dumps(v)
 
         try:
-            resp = self._session.post(url, data=request_params, timeout=120)
+            resp = self.service_request(url, "POST", data=request_params, timeout=120)
             resp.raise_for_status()
             data = resp.json()
             if "error" in data:
@@ -1741,7 +1998,7 @@ class ArcGISClient:
             url += f"&token={self.token}"
 
         try:
-            resp = self._session.get(url, timeout=60)
+            resp = self.service_request(url, "GET", timeout=60)
             resp.raise_for_status()
             data = resp.json()
             if "error" in data:
@@ -1878,8 +2135,8 @@ class ArcGISClient:
         if svc.endswith("/FeatureServer"):
             ms_url = svc.replace("/FeatureServer", "/MapServer")
             try:
-                test_resp = self._session.get(
-                    f"{ms_url}/export",
+                test_resp = self.service_request(
+                    f"{ms_url}/export", "GET",
                     params={"f": "json", "token": self._token},
                     timeout=15,
                 )
@@ -1926,7 +2183,7 @@ class ArcGISClient:
             try:
                 # Fetch metadata WITHOUT token first (public services).
                 # Token is org-specific and may be rejected by other servers.
-                meta_resp = self._session.get(svc, params={"f": "json"}, timeout=15)
+                meta_resp = self.service_request(svc, "GET", params={"f": "json"}, timeout=15)
                 meta_data = meta_resp.json()
                 full_extent = meta_data.get("fullExtent") or meta_data.get("initialExtent")
                 if full_extent:
@@ -1946,7 +2203,7 @@ class ArcGISClient:
             params["where"] = where
 
         try:
-            resp = self._session.get(export_url, params=params, timeout=60)
+            resp = self.service_request(export_url, "GET", params=params, timeout=60)
             resp.raise_for_status()
             data = resp.json()
 
@@ -1955,7 +2212,7 @@ class ArcGISClient:
                 # 498 = invalid token; retry without token for public services
                 if isinstance(err, dict) and err.get("code") == 498:
                     params.pop("token", None)
-                    resp = self._session.get(export_url, params=params, timeout=60)
+                    resp = self.service_request(export_url, "GET", params=params, timeout=60)
                     resp.raise_for_status()
                     data = resp.json()
                 else:
@@ -1966,7 +2223,7 @@ class ArcGISClient:
                 return {"error": "No image URL returned by export endpoint"}
 
             # Download the actual image
-            img_resp = self._session.get(image_href, timeout=60)
+            img_resp = self.service_request(image_href, "GET", timeout=60)
             img_resp.raise_for_status()
 
             # Save to temp file
@@ -2153,16 +2410,13 @@ class ArcGISClient:
         """
         import time
 
-        # Normalize URL
-        url = service_url.rstrip("/")
-        if not url.endswith("?"):
-            url += "?f=json"
-        else:
-            url += "f=json"
+        # Validate the supplied base URL, then add ArcGIS response format as a parameter.
+        url = normalize_service_url(service_url)
+        params = {"f": "json"}
 
         start = time.monotonic()
         try:
-            resp = self._session.get(url, timeout=timeout)
+            resp = self.service_request(url, "GET", params=params, timeout=timeout)
             latency_ms = round((time.monotonic() - start) * 1000)
             status_code = resp.status_code
 
@@ -2363,7 +2617,7 @@ class ArcGISClient:
         if t:
             data["token"] = t
         try:
-            resp = self._session.post(url, data=data, timeout=60)
+            resp = self.service_request(url, "POST", data=data, timeout=60)
             resp.raise_for_status()
             result = resp.json()
             if "error" in result:
@@ -2384,6 +2638,12 @@ class ArcGISClient:
         import tempfile
         from pathlib import Path
 
+        # Item IDs are 32 hex characters. Strict validation keeps a hostile
+        # item_id from escaping the thumbnails folder via the local filename
+        # or skewing the REST URL path below.
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", item_id or ""):
+            return {"error": "item_id must be a 32-character hex ArcGIS item ID"}
+
         details = self.get_item_details(item_id)
         if not details or "error" in details:
             return {"error": f"Could not retrieve item {item_id}"}
@@ -2398,12 +2658,12 @@ class ArcGISClient:
             thumb_url = thumb_name
         else:
             thumb_url = (
-                f"{self.sharing_url.rstrip('/')}/rest/content/items/"
+                f"{self.sharing_url.rstrip('/')}/content/items/"
                 f"{item_id}/info/{thumb_name}"
             )
 
         try:
-            resp = self._session.get(thumb_url, timeout=30)
+            resp = self._portal_request(thumb_url, "GET", timeout=30)
             resp.raise_for_status()
         except requests.exceptions.RequestException as e:
             return {"error": f"Thumbnail download failed: {e}"}
@@ -2411,7 +2671,10 @@ class ArcGISClient:
         out_dir = Path(tempfile.gettempdir()) / "arcgis_portal_mcp" / "thumbnails"
         out_dir.mkdir(parents=True, exist_ok=True)
         filename = thumb_name.split("/")[-1].split("?")[0] or f"{item_id}.png"
-        out_path = out_dir / f"{item_id}_{filename}"
+        # Sanitize the portal-provided name to a safe basename charset so a
+        # crafted thumbnail name cannot introduce separators or traversal.
+        filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or f"{item_id}.png"
+        out_path = out_dir / f"{item_id.lower()}_{filename}"
         out_path.write_bytes(resp.content)
         return {"file_path": str(out_path), "bytes": len(resp.content)}
 
@@ -2532,13 +2795,27 @@ class ArcGISClient:
     # ------------------------------------------------------------------
 
     def _set_portal_url(self, portal_url: str) -> None:
-        """Set portal and sharing URLs from base URL."""
-        self.portal_url = portal_url.rstrip("/")
-        if not self.portal_url.endswith("/rest"):
-            self.sharing_url = f"{self.portal_url}/sharing/rest"
-        else:
-            self.sharing_url = self.portal_url
-            self.portal_url = self.portal_url.rsplit("/sharing/rest", 1)[0]
+        """Validate and set portal and sharing URLs from a base URL."""
+        normalized_url = validate_portal_destination(
+            portal_url,
+            allowlist=os.environ.get("MCP_ALLOWED_PORTAL_URLS", ""),
+        )
+        if self.portal_url and normalized_url != self.portal_url:
+            # Never carry an old Portal's token or reconnect credentials over
+            # to a new destination, including when the new login later fails.
+            self._token = None
+            self._token_expires = None
+            self._username = None
+            self._user_info = None
+            self._auth_method = None
+            self._reconnect_params = {}
+        self.portal_url = normalized_url
+        self.sharing_url = f"{self.portal_url}/sharing/rest"
+        self._server_admin_url = ""
+        self._service_roots = None
+        self._server_admin_roots = []
+        self._hosting_admin_roots = []
+        self._portal_org_id = None
 
     def _sharing_request(
         self,
@@ -2553,15 +2830,18 @@ class ArcGISClient:
         params = dict(params or {})
         params["f"] = "json"
 
-        t = token or self.token
-        if t:
-            params["token"] = t
+        t = token if token is not None else self.token
 
         try:
+            request_options = {
+                "authenticated": bool(t),
+                "token": token,
+                "timeout": 30,
+            }
             if method.upper() == "GET":
-                resp = self._session.get(url, params=params, timeout=30)
+                resp = self._portal_request(url, "GET", params=params, **request_options)
             else:
-                resp = self._session.post(url, data=params, timeout=30)
+                resp = self._portal_request(url, "POST", data=params, **request_options)
 
             resp.raise_for_status()
             data = resp.json()
@@ -2578,7 +2858,7 @@ class ArcGISClient:
                 )
                 if is_auth_error and not _retried and self._try_reconnect():
                     return self._sharing_request(
-                        endpoint, params=params, token=token,
+                        endpoint, params=params, token=None,
                         method=method, _retried=True,
                     )
                 logger.warning("Sharing API error at %s: %s", endpoint, error)
@@ -3899,15 +4179,12 @@ class ArcGISClient:
         import time
         start = time.monotonic()
         try:
-            # Try HEAD first (no body download, faster)
-            resp = self._session.head(
-                url, timeout=timeout, allow_redirects=True,
-            )
+            # Item data can contain arbitrary URLs. Validate each destination,
+            # and refuse redirects so a trusted URL cannot bounce elsewhere.
+            resp = self.service_request(url, "HEAD", timeout=timeout)
             if resp.status_code == 405:
-                # Method not allowed, fall back to GET
-                resp = self._session.get(
-                    url, params={"f": "json"}, timeout=timeout,
-                    allow_redirects=True,
+                resp = self.service_request(
+                    url, "GET", params={"f": "json"}, timeout=timeout,
                 )
             latency = int((time.monotonic() - start) * 1000)
             status = "healthy" if resp.status_code < 400 else "unreachable"

@@ -31,6 +31,7 @@ from mcp.server.fastmcp import FastMCP
 
 from . import __version__
 from .client import ArcGISClient
+from .security import normalize_portal_url, validate_service_destination
 
 logger = logging.getLogger("arcgis-portal-mcp")
 
@@ -80,6 +81,7 @@ def _get_client() -> ArcGISClient:
     global _client
     if _client is None:
         _client = ArcGISClient()
+    _client._read_only = _READ_ONLY
     return _client
 
 
@@ -123,20 +125,37 @@ def _load_allowlists() -> dict[str, list[str] | None]:
 
 
 def _check_portal_url(url: str) -> str | None:
-    """Check if a portal URL is on the allowlist. Returns error or None."""
-    lists = _load_allowlists()
-    allowed = lists["portal_urls"]
+    """Validate a portal URL and require an exact allowlist match when configured."""
+    try:
+        normalized = normalize_portal_url(url)
+    except ValueError as exc:
+        return str(exc)
+
+    allowed = _load_allowlists()["portal_urls"]
     if allowed is None:
-        return None  # no restriction
-    normalised = url.rstrip("/").lower()
-    for entry in allowed:
-        if normalised.startswith(entry.lower()):
-            return None
+        return None
+    try:
+        normalized_allowed = {normalize_portal_url(entry) for entry in allowed}
+    except ValueError as exc:
+        return f"Invalid MCP_ALLOWED_PORTAL_URLS configuration: {exc}"
+    if normalized in normalized_allowed:
+        return None
     return (
-        f"Portal URL '{url}' is not on the allowlist. "
-        f"Allowed: {', '.join(allowed)}. "
-        "Set MCP_ALLOWED_PORTAL_URLS in .env to permit this portal."
+        "Portal URL does not exactly match MCP_ALLOWED_PORTAL_URLS. "
+        f"Allowed: {', '.join(allowed)}."
     )
+
+
+def _check_credential_portal_url(portal_url: str, configured_url: str | None) -> str | None:
+    """Bind credentials loaded from configuration to their configured Portal."""
+    if not configured_url:
+        return "A portal_url must be configured alongside environment credentials."
+    try:
+        if normalize_portal_url(portal_url) != normalize_portal_url(configured_url):
+            return "Portal URL does not match the Portal configured for these credentials."
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _check_item_owner(item_id: str) -> str | None:
@@ -176,16 +195,21 @@ def _check_service_url(url: str) -> str | None:
     """Check if a service URL is on the allowlist. Returns error or None."""
     lists = _load_allowlists()
     allowed = lists["service_urls"]
-    if allowed is None:
-        return None
-    normalised = url.rstrip("/").lower()
-    for entry in allowed:
-        if normalised.startswith(entry.lower()):
-            return None
-    return (
-        f"Service URL '{url}' is not on the allowlist. "
-        f"Allowed prefixes: {', '.join(allowed)}."
-    )
+    client = _get_client()
+    try:
+        validate_service_destination(
+            url, client._trusted_service_roots(), allowlist=",".join(allowed or []),
+        )
+    except ValueError as exc:
+        from .security import is_arcgis_online_service_for_org
+        if not is_arcgis_online_service_for_org(url, client.portal_url, client._portal_org_id):
+            return str(exc)
+        if allowed:
+            try:
+                validate_service_destination(url, [url], allowlist=",".join(allowed))
+            except ValueError as allow_exc:
+                return str(allow_exc)
+    return None
 
 
 # =========================================================================
@@ -222,12 +246,19 @@ _WRITE_TOOLS: set[str] = {
     "update_org_settings", "clean_logs",
     # Collaborations
     "sync_collaboration",
+    # Group & folder lifecycle (v1.10.0) — delete_folder cascades to every
+    # item inside the folder, so it must never run in read-only mode.
+    "update_group", "delete_group", "remove_from_group", "delete_folder",
     # Group content migration
     "import_group_content",
+    # Export creates portal-side packages (new content + data export).
+    "export_group_content",
     # v1.12.0: User lifecycle & bulk operations
     "bulk_reassign_ownership", "offboard_user",
     # v1.15.0: Server admin & batch edits
     "start_service", "stop_service", "apply_edits_batch",
+    # Arbitrary geoprocessing tasks may mutate data or server state.
+    "execute_gp_task", "submit_gp_job",
 }
 
 
@@ -475,6 +506,9 @@ def connect_portal(
     """
     client = _get_client()
 
+    if _READ_ONLY and not (auth_method == "auto" and client.is_connected):
+        return {"status": "error", "error": "Read-only mode blocks new authentication or credential changes."}
+
     try:
         # Allowlist: check portal URL before connecting
         if portal_url:
@@ -505,18 +539,26 @@ def connect_portal(
 
         elif auth_method == "username_password":
             env = _load_env()
+            env_username = env.get("username") or os.environ.get("ARCGIS_USERNAME")
+            env_password = env.get("password") or os.environ.get("ARCGIS_PASSWORD")
+            env_portal_url = env.get("portal_url") or os.environ.get("PORTAL_URL")
+            uses_env_credentials = (not username and bool(env_username)) or (not password and bool(env_password))
             if not username:
-                username = env.get("username") or os.environ.get("ARCGIS_USERNAME")
+                username = env_username
             if not password:
-                password = env.get("password") or os.environ.get("ARCGIS_PASSWORD")
+                password = env_password
             if not portal_url:
-                portal_url = env.get("portal_url") or os.environ.get("PORTAL_URL")
+                portal_url = env_portal_url
 
             if not all([portal_url, username, password]):
                 return {
                     "status": "error",
                     "error": "portal_url, username, and password are required (or set in .env)",
                 }
+            if uses_env_credentials:
+                url_err = _check_credential_portal_url(portal_url, env_portal_url)
+                if url_err:
+                    return {"status": "error", "error": url_err}
             result = client.connect_username_password(portal_url, username, password)
             return {
                 "status": "ok",
@@ -531,7 +573,7 @@ def connect_portal(
                 return {"status": "error", "error": "token is required for token auth"}
             if not portal_url:
                 return {"status": "error", "error": "portal_url is required for token auth"}
-            user_info = client.connect_portal(portal_url, token)
+            user_info = client.connect_token(portal_url, token)
             return {
                 "status": "ok",
                 "username": client.username,
@@ -543,18 +585,26 @@ def connect_portal(
 
         elif auth_method == "client_credentials":
             # Fall back to .env values if not explicitly provided
+            env_client_id = os.environ.get("oauth_client_id") or os.environ.get("OAUTH_CLIENT_ID")
+            env_client_secret = os.environ.get("oauth_client_secret") or os.environ.get("OAUTH_CLIENT_SECRET")
+            env_portal_url = os.environ.get("portal_url") or os.environ.get("PORTAL_URL")
+            uses_env_credentials = (not client_id and bool(env_client_id)) or (not client_secret and bool(env_client_secret))
             if not client_id:
-                client_id = os.environ.get("oauth_client_id") or os.environ.get("OAUTH_CLIENT_ID")
+                client_id = env_client_id
             if not client_secret:
-                client_secret = os.environ.get("oauth_client_secret") or os.environ.get("OAUTH_CLIENT_SECRET")
+                client_secret = env_client_secret
             if not portal_url:
-                portal_url = os.environ.get("portal_url") or os.environ.get("PORTAL_URL")
+                portal_url = env_portal_url
 
             if not all([portal_url, client_id, client_secret]):
                 return {
                     "status": "error",
                     "error": "portal_url, client_id, and client_secret are required (or set in .env)",
                 }
+            if uses_env_credentials:
+                url_err = _check_credential_portal_url(portal_url, env_portal_url)
+                if url_err:
+                    return {"status": "error", "error": url_err}
             result = client.connect_client_credentials(portal_url, client_id, client_secret)
             return {
                 "status": "ok",
@@ -565,18 +615,26 @@ def connect_portal(
             }
 
         elif auth_method == "oauth2":
+            env_client_id = os.environ.get("oauth_client_id") or os.environ.get("OAUTH_CLIENT_ID")
+            env_client_secret = os.environ.get("oauth_client_secret") or os.environ.get("OAUTH_CLIENT_SECRET")
+            env_portal_url = os.environ.get("portal_url") or os.environ.get("PORTAL_URL")
+            uses_env_credentials = (not client_id and bool(env_client_id)) or (not client_secret and bool(env_client_secret))
             if not client_id:
-                client_id = os.environ.get("oauth_client_id") or os.environ.get("OAUTH_CLIENT_ID")
+                client_id = env_client_id
             if not client_secret:
-                client_secret = os.environ.get("oauth_client_secret") or os.environ.get("OAUTH_CLIENT_SECRET")
+                client_secret = env_client_secret
             if not portal_url:
-                portal_url = os.environ.get("portal_url") or os.environ.get("PORTAL_URL")
+                portal_url = env_portal_url
 
             if not all([portal_url, client_id, client_secret]):
                 return {
                     "status": "error",
                     "error": "portal_url, client_id, and client_secret are required (or set in .env)",
                 }
+            if uses_env_credentials:
+                url_err = _check_credential_portal_url(portal_url, env_portal_url)
+                if url_err:
+                    return {"status": "error", "error": url_err}
             result = client.connect_oauth2(portal_url, client_id, client_secret)
             return {
                 "status": "ok",
@@ -708,7 +766,7 @@ def list_layers(item_id: str) -> dict[str, Any]:
         if client.token:
             params["token"] = client.token
 
-        resp = client._session.get(service_url, params=params, timeout=30)
+        resp = client.service_request(service_url, method="GET", params=params, timeout=30)
         service_data = resp.json()
 
         if "error" in service_data:
@@ -803,6 +861,10 @@ def get_gp_task_info(
     if not client:
         return {"status": "error", "error": "Not connected. Call connect_portal first."}
 
+    svc_err = _check_service_url(gp_service_url)
+    if svc_err:
+        return {"status": "error", "error": svc_err}
+
     result = client.get_gp_task_info(gp_service_url)
     if "error" in result:
         return {"status": "error", "error": result["error"]}
@@ -892,7 +954,7 @@ def query_features(
             params.pop("resultRecordCount", None)
 
         # Execute query
-        resp = client._session.get(query_url, params=params, timeout=60)
+        resp = client.service_request(query_url, method="GET", params=params, timeout=60)
         result = resp.json()
 
         if "error" in result:
@@ -1760,6 +1822,8 @@ def upload_item(
     Service Definition, and other GIS file formats. After uploading,
     use publish_from_item to publish it as a hosted feature service.
 
+    Sensitive files (.env, private keys, credential stores) are refused.
+
     Args:
         file_path: Local path to the file to upload.
         title: Item title.
@@ -1778,8 +1842,32 @@ def upload_item(
     if not client:
         return {"status": "error", "error": "Not connected. Call connect_portal first."}
 
+    from pathlib import Path
+    upload_path = Path(file_path).expanduser().resolve()
+    roots = [Path.cwd().resolve()]
+    roots.extend(Path(p.strip()).expanduser().resolve() for p in os.environ.get("MCP_ALLOWED_UPLOAD_DIRS", "").split(",") if p.strip())
+    if not upload_path.is_file() or not any(upload_path.is_relative_to(root) for root in roots):
+        return {"status": "error", "error": "Upload must be a regular file inside the current directory or MCP_ALLOWED_UPLOAD_DIRS."}
+    if upload_path.stat().st_size > 100 * 1024 * 1024:
+        return {"status": "error", "error": "Upload exceeds the 100 MiB limit."}
+
+    # Sensitive-file blocklist: the default upload root is the working
+    # directory, where the server's own .env credentials live, so credential
+    # and key files are refused from any allowed location.
+    upload_name = upload_path.name.lower()
+    if (
+        upload_name.startswith(".")
+        or upload_name.endswith((".env", ".pem", ".key", ".p12", ".pfx"))
+        or upload_name.startswith(("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
+        or any(marker in upload_name for marker in ("credential", "password", "secret"))
+    ):
+        return {
+            "status": "error",
+            "error": "Upload refused: .env, private key, and credential files are blocked.",
+        }
+
     result = client.upload_file(
-        file_path=file_path,
+        file_path=str(upload_path),
         title=title,
         type_=type,
         tags=tags,
@@ -1788,6 +1876,8 @@ def upload_item(
         access=access,
         owner=owner or None,
     )
+    if result and "error" in result:
+        return {"status": "error", "error": result["error"]}
     return {"status": "ok", "result": result}
 
 
@@ -1836,6 +1926,8 @@ def publish_from_item(
         publish_parameters=pub_params,
         owner=owner or None,
     )
+    if result and "error" in result:
+        return {"status": "error", "error": result["error"]}
     return {"status": "ok", "result": result}
 
 
@@ -1926,6 +2018,10 @@ def execute_gp_task(
     if not client:
         return {"status": "error", "error": "Not connected. Call connect_portal first."}
 
+    svc_err = _check_service_url(gp_service_url)
+    if svc_err:
+        return {"status": "error", "error": svc_err}
+
     try:
         gp_params = json.loads(params) if params else {}
     except json.JSONDecodeError:
@@ -1955,6 +2051,10 @@ def submit_gp_job(
     client = _require_connected()
     if not client:
         return {"status": "error", "error": "Not connected. Call connect_portal first."}
+
+    svc_err = _check_service_url(gp_service_url)
+    if svc_err:
+        return {"status": "error", "error": svc_err}
 
     try:
         gp_params = json.loads(params) if params else {}
@@ -1986,6 +2086,10 @@ def get_gp_job_status(
     client = _require_connected()
     if not client:
         return {"status": "error", "error": "Not connected. Call connect_portal first."}
+
+    svc_err = _check_service_url(gp_service_url)
+    if svc_err:
+        return {"status": "error", "error": svc_err}
 
     result = client.get_gp_job_status(gp_service_url, job_id)
     return {"status": "ok", "result": result}

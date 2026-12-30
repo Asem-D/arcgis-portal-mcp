@@ -305,7 +305,9 @@ def test_export_map_image_rejects_bad_where():
     from arcgis_portal_mcp.server import export_map_image
 
     # Patch _require_connected to return a mock client
-    with patch("arcgis_portal_mcp.server._require_connected") as mock_req:
+    with patch("arcgis_portal_mcp.server._require_connected") as mock_req, patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         mock_client = MagicMock()
         mock_req.return_value = mock_client
         result = export_map_image(
@@ -321,7 +323,9 @@ def test_add_features_invalid_json():
     """add_features should return error for invalid JSON."""
     from arcgis_portal_mcp.server import add_features
 
-    with patch("arcgis_portal_mcp.server._require_connected") as mock_req:
+    with patch("arcgis_portal_mcp.server._require_connected") as mock_req, patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         mock_req.return_value = MagicMock()
         result = add_features("https://example.com/FeatureServer", 0, "not json!")
         assert result["status"] == "error"
@@ -332,7 +336,9 @@ def test_update_features_invalid_json():
     """update_features should return error for invalid JSON."""
     from arcgis_portal_mcp.server import update_features
 
-    with patch("arcgis_portal_mcp.server._require_connected") as mock_req:
+    with patch("arcgis_portal_mcp.server._require_connected") as mock_req, patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         mock_req.return_value = MagicMock()
         result = update_features("https://example.com/FeatureServer", 0, "not json!")
         assert result["status"] == "error"
@@ -811,7 +817,9 @@ def test_check_service_health_success():
         "max_record_count": 1000,
     }
 
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = check_service_health(service_url="https://example.com/arcgis/rest/services/Test/MapServer")
         assert result["status"] == "ok"
         assert result["result"]["available"] is True
@@ -853,6 +861,8 @@ def test_client_upload_file_uses_additem_endpoint():
     client = ArcGISClient()
     client._token = "fake-token"
     client._username = "testuser"
+    client.portal_url = "https://example.com"
+    client.sharing_url = "https://example.com/sharing/rest"
 
     import tempfile, os
     with tempfile.NamedTemporaryFile(suffix=".csv", delete=False, mode="w") as f:
@@ -958,6 +968,7 @@ def test_client_check_service_health_ok():
     """check_service_health should return service info on success."""
     client = ArcGISClient()
     client._token = "fake-token"
+    client._service_roots = ["https://example.com/arcgis/rest/services"]
 
     mock_response = MagicMock()
     mock_response.status_code = 200
@@ -982,6 +993,7 @@ def test_client_check_service_health_timeout():
 
     client = ArcGISClient()
     client._token = "fake-token"
+    client._service_roots = ["https://example.com/arcgis/rest/services"]
 
     with patch.object(client._session, "get", side_effect=_requests.exceptions.Timeout("Timed out")):
         result = client.check_service_health("https://example.com/arcgis/rest/services/Test/MapServer")
@@ -996,6 +1008,7 @@ def test_client_check_service_health_connection_error():
 
     client = ArcGISClient()
     client._token = "fake-token"
+    client._service_roots = ["https://example.com/arcgis/rest/services"]
 
     with patch.object(client._session, "get", side_effect=_requests.exceptions.ConnectionError("Refused")):
         result = client.check_service_health("https://example.com/arcgis/rest/services/Test/MapServer")
@@ -1409,10 +1422,14 @@ def test_write_tools_covers_expected_mutations():
 
     critical = {
         "add_features", "update_features", "delete_features",
-        "delete_item", "batch_delete_items",
+        "delete_item", "batch_delete_items", "execute_gp_task", "submit_gp_job",
         "create_group", "create_service", "upload_item",
         "publish_from_item", "create_webhook", "delete_webhook",
         "update_org_settings", "clean_logs",
+        # Group & folder lifecycle: delete_folder cascades to all folder items.
+        "update_group", "delete_group", "remove_from_group", "delete_folder",
+        # Export creates portal-side packages (new content + data export).
+        "export_group_content",
     }
     assert critical.issubset(srv._WRITE_TOOLS), (
         f"Missing from _WRITE_TOOLS: {critical - srv._WRITE_TOOLS}"
@@ -2517,25 +2534,24 @@ def test_client_offboard_user_not_found():
 
 
 def test_client_get_server_admin_url_derivation():
-    """_get_server_admin_url should derive admin base from geometry helper URL."""
+    """_get_server_admin_url should use the federated Server admin URL."""
     client = ArcGISClient()
-    with patch.object(client, "get_portal_info", return_value={
-        "helperServices": {
-            "geometry": {
-                "url": "https://gis.example.com/arcgis/rest/services/Geometry/GeometryServer",
-            },
-        },
-    }):
+    client.portal_url = "https://gis.example.com/portal"
+    with patch.object(client, "_sharing_request", return_value={
+        "servers": [{"adminUrl": "https://gis.example.com/arcgis/admin"}],
+    }) as sharing_request:
         url = client._get_server_admin_url()
         assert url == "https://gis.example.com/arcgis/admin"
         # Result should be cached (second call does not re-fetch)
         assert client._server_admin_url == url
+        sharing_request.assert_called_once_with("/portals/self/servers")
 
 
-def test_client_get_server_admin_url_missing_helpers():
-    """_get_server_admin_url should return None when helperServices is unusable."""
+def test_client_get_server_admin_url_missing_federated_servers():
+    """_get_server_admin_url should return None without federated servers."""
     client = ArcGISClient()
-    with patch.object(client, "get_portal_info", return_value={"helperServices": {}}):
+    client.portal_url = "https://gis.example.com/portal"
+    with patch.object(client, "_sharing_request", return_value={"servers": []}):
         assert client._get_server_admin_url() is None
 
 
@@ -2610,6 +2626,7 @@ def test_client_apply_edits_payload():
     client = ArcGISClient()
     client._token = "tok"
     client._token_expires = 9999999999999
+    client._service_roots = ["https://example.com/FeatureServer"]
     with patch.object(client._session, "post") as mock_post:
         mock_post.return_value = MagicMock(
             raise_for_status=MagicMock(),
@@ -2641,27 +2658,28 @@ def test_client_get_item_thumbnail_success():
     from pathlib import Path
 
     client = ArcGISClient()
-    client.sharing_url = "https://example.com/sharing"
+    client.portal_url = "https://example.com"
+    client.sharing_url = "https://example.com/sharing/rest"
     with patch.object(client, "get_item_details", return_value={"thumbnail": "thumb.png"}):
         with patch.object(client._session, "get") as mock_get:
             mock_get.return_value = MagicMock(
                 raise_for_status=MagicMock(),
                 content=b"fakepng",
             )
-            result = client.get_item_thumbnail("item123")
+            result = client.get_item_thumbnail("a1b2c3d4e5f60718293a4b5c6d7e8f90")
             assert result["bytes"] == 7
-            assert "item123_thumb.png" in result["file_path"]
+            assert "a1b2c3d4e5f60718293a4b5c6d7e8f90_thumb.png" in result["file_path"]
             assert Path(result["file_path"]).exists()
             Path(result["file_path"]).unlink()
             url = mock_get.call_args[0][0]
-            assert url == "https://example.com/sharing/rest/content/items/item123/info/thumb.png"
+            assert url == "https://example.com/sharing/rest/content/items/a1b2c3d4e5f60718293a4b5c6d7e8f90/info/thumb.png"
 
 
 def test_client_get_item_thumbnail_missing():
     """get_item_thumbnail should error when the item has no thumbnail."""
     client = ArcGISClient()
     with patch.object(client, "get_item_details", return_value={"thumbnail": ""}):
-        result = client.get_item_thumbnail("item123")
+        result = client.get_item_thumbnail("a1b2c3d4e5f60718293a4b5c6d7e8f90")
         assert "error" in result
         assert "no thumbnail" in result["error"]
 
@@ -2701,7 +2719,9 @@ def test_get_service_details_tool():
 
     mock_client = MagicMock()
     mock_client.get_service_details.return_value = {"status": "Started", "instances": 2}
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = get_service_details(
             service_url="https://example.com/arcgis/rest/services/Test/FeatureServer",
         )
@@ -2715,7 +2735,9 @@ def test_start_service_tool():
 
     mock_client = MagicMock()
     mock_client.start_service.return_value = {"status": "success"}
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = start_service(service_url="https://example.com/FeatureServer")
         assert result["status"] == "ok"
         mock_client.start_service.assert_called_once_with("https://example.com/FeatureServer")
@@ -2726,7 +2748,9 @@ def test_stop_service_requires_confirm():
     from arcgis_portal_mcp.server import stop_service
 
     mock_client = MagicMock()
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = stop_service(service_url="https://example.com/FeatureServer")
         assert result["status"] == "error"
         assert "confirm=true" in result["error"]
@@ -2739,7 +2763,9 @@ def test_stop_service_with_confirm():
 
     mock_client = MagicMock()
     mock_client.stop_service.return_value = {"status": "success"}
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = stop_service(service_url="https://example.com/FeatureServer", confirm=True)
         assert result["status"] == "ok"
         mock_client.stop_service.assert_called_once_with("https://example.com/FeatureServer")
@@ -2778,7 +2804,9 @@ def test_apply_edits_batch_invalid_json():
     from arcgis_portal_mcp.server import apply_edits_batch
 
     mock_client = MagicMock()
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = apply_edits_batch("https://example.com/FeatureServer", 0, adds="not json!")
         assert result["status"] == "error"
         assert "not valid JSON" in result["error"]
@@ -2789,7 +2817,9 @@ def test_apply_edits_batch_rejects_non_array():
     from arcgis_portal_mcp.server import apply_edits_batch
 
     mock_client = MagicMock()
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = apply_edits_batch("https://example.com/FeatureServer", 0, adds='{"a": 1}')
         assert result["status"] == "error"
         assert "must be a JSON array" in result["error"]
@@ -2800,7 +2830,9 @@ def test_apply_edits_batch_requires_payload():
     from arcgis_portal_mcp.server import apply_edits_batch
 
     mock_client = MagicMock()
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = apply_edits_batch("https://example.com/FeatureServer", 0)
         assert result["status"] == "error"
         assert "at least one" in result["error"]
@@ -2816,7 +2848,9 @@ def test_apply_edits_batch_success():
         "updateResults": [],
         "deleteResults": [],
     }
-    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
+    with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client), patch(
+        "arcgis_portal_mcp.server._check_service_url", return_value=None,
+    ):
         result = apply_edits_batch(
             "https://example.com/FeatureServer", 0,
             adds='[{"attributes": {"NAME": "A"}}]',
@@ -2888,7 +2922,7 @@ def test_query_features_return_distinct_values():
     mock_resp.json.return_value = {
         "features": [{"attributes": {"TYPE": "A"}}, {"attributes": {"TYPE": "B"}}],
     }
-    mock_client._session.get.return_value = mock_resp
+    mock_client.service_request.return_value = mock_resp
     with patch("arcgis_portal_mcp.server._require_connected", return_value=mock_client):
         result = query_features(
             item_id="item123", out_fields="TYPE", return_distinct_values=True,
@@ -2896,7 +2930,7 @@ def test_query_features_return_distinct_values():
         assert result["status"] == "ok"
         assert result["count"] == 2
         assert result["distinct_values"][0]["TYPE"] == "A"
-        params = mock_client._session.get.call_args.kwargs["params"]
+        params = mock_client.service_request.call_args.kwargs["params"]
         assert params["returnDistinctValues"] == "true"
         assert params["returnGeometry"] == "false"
         assert "resultRecordCount" not in params
