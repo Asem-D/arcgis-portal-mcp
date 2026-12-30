@@ -51,7 +51,8 @@ dev = [
     "ruff>=0.1.0",
 ]
 
-# [project.scripts] -- entry point defined in __main__.py for now
+[project.scripts]
+arcgis-portal-mcp = "arcgis_portal_mcp.server:main"
 
 [project.urls]
 Homepage = "https://github.com/Asem-D/arcgis-portal-mcp"

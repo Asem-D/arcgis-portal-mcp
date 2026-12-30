@@ -126,7 +126,13 @@ Works with Claude Desktop, Cursor, VS Code Copilot, and any MCP-compatible clien
 ## Installation
 
 ```bash
-pip install git+https://github.com/Asem-D/arcgis-portal-mcp.git
+pip install arcgis-portal-mcp
+```
+
+Or run it directly without installing (uv):
+
+```bash
+uvx arcgis-portal-mcp
 ```
 
 Or clone and install from source:
@@ -188,6 +194,18 @@ For MCP clients (Claude Desktop, Cursor, etc.), the simplest setup uses a `.env`
 ```
 
 The server auto-connects from `.env` (searched in package dir, CWD, or `~/.arcgis-portal-mcp/`). No env vars needed in the MCP config.
+
+If you installed via pip, you can use the console script instead (no `cwd` needed):
+
+```json
+{
+  "mcpServers": {
+    "arcgis-portal": {
+      "command": "arcgis-portal-mcp"
+    }
+  }
+}
+```
 
 Alternatively, pass credentials via MCP client env vars:
 
